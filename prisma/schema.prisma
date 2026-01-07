@@ -1,0 +1,531 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// =============================================================================
+// AUTH
+// =============================================================================
+
+model User {
+  id            String    @id @default(cuid())
+  email         String    @unique
+  emailVerified DateTime?
+  passwordHash  String?
+  name          String?
+  image         String?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  accounts    Account[]
+  sessions    Session[]
+  memberships BusinessMember[]
+}
+
+model Account {
+  id                String  @id @default(cuid())
+  userId            String
+  type              String
+  provider          String
+  providerAccountId String
+  refresh_token     String? @db.Text
+  access_token      String? @db.Text
+  expires_at        Int?
+  token_type        String?
+  scope             String?
+  id_token          String? @db.Text
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerAccountId])
+}
+
+model Session {
+  id           String   @id @default(cuid())
+  sessionToken String   @unique
+  userId       String
+  expires      DateTime
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+// =============================================================================
+// BUSINESS (TENANT)
+// =============================================================================
+
+model Business {
+  id   String @id @default(cuid())
+  name String
+  slug String @unique
+
+  // Billing
+  stripeCustomerId String? @unique
+  planKey          String  @default("starter") // starter, pro, team
+  billingStatus    String  @default("TRIALING") // TRIALING, ACTIVE, PAST_DUE, CANCELLED
+  trialEndsAt      DateTime?
+
+  // Stripe Connect (for accepting payments)
+  stripeConnectedAccountId  String? @unique
+  connectOnboardingComplete Boolean @default(false)
+
+  // Settings
+  timezone String @default("America/New_York")
+  currency String @default("USD")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Relations
+  members      BusinessMember[]
+  customers    Customer[]
+  pools        Pool[]
+  services     Service[]
+  serviceVisits ServiceVisit[]
+  technicians  Technician[]
+  routes       Route[]
+  invoices     Invoice[]
+  leads        Lead[]
+  site         Site?
+}
+
+model BusinessMember {
+  id         String   @id @default(cuid())
+  businessId String
+  userId     String
+  role       String   @default("STAFF") // OWNER, ADMIN, STAFF
+  createdAt  DateTime @default(now())
+
+  business Business @relation(fields: [businessId], references: [id])
+  user     User     @relation(fields: [userId], references: [id])
+
+  @@unique([businessId, userId])
+}
+
+// =============================================================================
+// CUSTOMERS (Pool Owners)
+// =============================================================================
+
+model Customer {
+  id         String  @id @default(cuid())
+  businessId String
+  firstName  String
+  lastName   String
+  email      String
+  phone      String?
+
+  // Address (for invoicing)
+  address    Json?   // { street, city, state, zip }
+
+  notes      String?
+
+  // Attribution
+  source      String?  // WEBSITE, REFERRAL, GOOGLE_ADS, YELP, DOORHANGER
+  utmSource   String?
+  utmMedium   String?
+  utmCampaign String?
+
+  // Billing
+  defaultPaymentMethodId String?
+  stripeCustomerId       String?
+
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+  deletedAt DateTime?
+
+  business Business  @relation(fields: [businessId], references: [id])
+  pools    Pool[]
+  invoices Invoice[]
+
+  @@unique([businessId, email])
+  @@index([businessId])
+}
+
+// =============================================================================
+// POOLS (Industry-specific subject)
+// =============================================================================
+
+model Pool {
+  id           String   @id @default(cuid())
+  businessId   String
+  customerId   String
+
+  name         String   // "Main Pool", "Spa", "Backyard Pool"
+  type         String   // INGROUND, ABOVE_GROUND, SPA, SALTWATER
+  volume       Int?     // Gallons
+  surface      String?  // PLASTER, VINYL, FIBERGLASS, TILE
+
+  // Equipment
+  equipment    Json?    // { pump: "Pentair 1.5HP", filter: "DE 60sqft", heater: "Gas 400k BTU" }
+
+  // Access
+  address      Json     // { street, city, state, zip, lat, lng }
+  gateCode     String?
+  accessNotes  String?  // "Dog in yard, ring doorbell first"
+
+  photoUrl     String?
+
+  // Service Schedule
+  serviceDay   String?  // MONDAY, TUESDAY, etc.
+  serviceFrequency String @default("WEEKLY") // WEEKLY, BIWEEKLY, MONTHLY
+
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  business      Business       @relation(fields: [businessId], references: [id])
+  customer      Customer       @relation(fields: [customerId], references: [id])
+  serviceVisits ServiceVisit[]
+  serviceLogs   ServiceLog[]
+
+  @@index([businessId])
+  @@index([customerId])
+}
+
+// =============================================================================
+// SERVICES (Service Types)
+// =============================================================================
+
+model Service {
+  id              String  @id @default(cuid())
+  businessId      String
+  name            String  // "Weekly Maintenance", "Filter Clean", "Green Pool Treatment"
+  description     String?
+  durationMinutes Int     @default(30)
+  basePriceCents  Int
+
+  // Category
+  category        String  @default("MAINTENANCE") // MAINTENANCE, REPAIR, OPENING, CLOSING, ONE_TIME
+
+  isActive        Boolean @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  business      Business       @relation(fields: [businessId], references: [id])
+  serviceVisits ServiceVisit[]
+
+  @@index([businessId])
+}
+
+// =============================================================================
+// SERVICE VISITS (Scheduled service appointments)
+// =============================================================================
+
+model ServiceVisit {
+  id             String   @id @default(cuid())
+  businessId     String
+  poolId         String
+  serviceId      String
+  technicianId   String?
+  routeId        String?
+
+  reference      String   @unique // SV-2024-001234
+
+  // Schedule
+  scheduledDate  DateTime
+  scheduledTime  String?  // "AM", "PM", or "09:00"
+  estimatedMinutes Int    @default(30)
+
+  // Status: SCHEDULED, EN_ROUTE, IN_PROGRESS, COMPLETED, SKIPPED, CANCELLED
+  status         String   @default("SCHEDULED")
+  arrivedAt      DateTime?
+  completedAt    DateTime?
+  skippedReason  String?  // "Gate locked", "Pool access blocked"
+
+  // Billing
+  basePriceCents Int
+  addOnsCents    Int      @default(0)
+  totalCents     Int
+  invoiceId      String?
+
+  notes          String?
+
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  business   Business    @relation(fields: [businessId], references: [id])
+  pool       Pool        @relation(fields: [poolId], references: [id])
+  service    Service     @relation(fields: [serviceId], references: [id])
+  technician Technician? @relation(fields: [technicianId], references: [id])
+  route      Route?      @relation(fields: [routeId], references: [id])
+  serviceLog ServiceLog?
+  invoice    Invoice?    @relation(fields: [invoiceId], references: [id])
+
+  @@index([businessId, scheduledDate])
+  @@index([businessId, status])
+  @@index([technicianId, scheduledDate])
+}
+
+// =============================================================================
+// SERVICE LOGS (Proof of Service)
+// =============================================================================
+
+model ServiceLog {
+  id             String   @id @default(cuid())
+  serviceVisitId String   @unique
+  poolId         String
+  technicianId   String
+
+  // Water Chemistry Readings
+  phLevel        Float?   // 7.2-7.6 ideal
+  chlorineLevel  Float?   // Free chlorine ppm (1-3 ideal)
+  combinedChlorine Float? // Combined chlorine ppm
+  alkalinity     Float?   // Total alkalinity ppm (80-120 ideal)
+  calciumHardness Float?  // ppm (200-400 ideal)
+  cyanuricAcid   Float?   // Stabilizer ppm (30-50 ideal)
+  saltLevel      Float?   // ppm (for salt pools, 2700-3400 ideal)
+  waterTemp      Float?   // Fahrenheit
+  phosphates     Float?   // ppb
+  tds            Float?   // Total dissolved solids
+
+  // Calculated Index
+  lsiIndex       Float?   // Langelier Saturation Index
+
+  // Chemicals Added
+  chemicalsAdded Json?    // [{ type: "chlorine", product: "Cal-Hypo 68%", amount: 2, unit: "lbs" }]
+
+  // Tasks Performed
+  tasksCompleted Json?    // ["Skimmed surface", "Brushed walls", "Emptied pump basket", "Backwashed filter"]
+
+  // Photos (proof of service)
+  beforePhotos   Json?    // [{ url: "...", caption: "Before cleaning" }]
+  afterPhotos    Json?    // [{ url: "...", caption: "Crystal clear!" }]
+
+  // Notes
+  techNotes      String?  // Internal notes for office
+  issuesFound    String?  // "Noticed pump making noise, recommend inspection"
+
+  // Customer communication
+  emailedAt      DateTime?
+  emailedTo      String?
+
+  completedAt    DateTime @default(now())
+
+  serviceVisit   ServiceVisit @relation(fields: [serviceVisitId], references: [id])
+  pool           Pool         @relation(fields: [poolId], references: [id])
+  technician     Technician   @relation(fields: [technicianId], references: [id])
+
+  @@index([poolId])
+  @@index([completedAt])
+}
+
+// =============================================================================
+// TECHNICIANS
+// =============================================================================
+
+model Technician {
+  id           String   @id @default(cuid())
+  businessId   String
+  userId       String?  // Linked to user account if they log in
+
+  name         String
+  phone        String?
+  email        String?
+  photoUrl     String?
+
+  // Certifications
+  cpoCertified   Boolean  @default(false) // Certified Pool Operator
+  cpoExpiration  DateTime?
+  afoCertified   Boolean  @default(false) // Aquatic Facility Operator
+  afoExpiration  DateTime?
+
+  // Live Location (for dispatch/tracking)
+  lastLatitude   Float?
+  lastLongitude  Float?
+  lastLocationAt DateTime?
+
+  // Performance
+  avgRating      Float?
+  totalVisits    Int      @default(0)
+
+  isActive       Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  business      Business       @relation(fields: [businessId], references: [id])
+  routes        Route[]
+  serviceVisits ServiceVisit[]
+  serviceLogs   ServiceLog[]
+
+  @@unique([businessId, userId])
+  @@index([businessId])
+}
+
+// =============================================================================
+// ROUTES (Daily Route Planning)
+// =============================================================================
+
+model Route {
+  id           String   @id @default(cuid())
+  businessId   String
+  technicianId String
+
+  name         String   // "Monday AM Route", "John's Tuesday Route"
+  date         DateTime @db.Date
+
+  // Status: PLANNED, IN_PROGRESS, COMPLETED
+  status       String   @default("PLANNED")
+
+  // Optimization Results
+  optimizedOrder Json?   // [poolId1, poolId2, ...] - ordered stop sequence
+  estimatedMiles Float?
+  estimatedMinutes Int?
+  actualMiles    Float?
+  actualMinutes  Int?
+
+  startedAt    DateTime?
+  completedAt  DateTime?
+
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  business   Business       @relation(fields: [businessId], references: [id])
+  technician Technician     @relation(fields: [technicianId], references: [id])
+  visits     ServiceVisit[]
+
+  @@unique([businessId, technicianId, date])
+  @@index([businessId, date])
+}
+
+// =============================================================================
+// INVOICES
+// =============================================================================
+
+model Invoice {
+  id           String   @id @default(cuid())
+  businessId   String
+  customerId   String
+
+  reference    String   @unique // INV-2024-001234
+
+  // Period
+  periodStart  DateTime
+  periodEnd    DateTime
+
+  // Line Items
+  lineItems    Json     // [{ description, quantity, unitCents, totalCents, visitId? }]
+
+  // Totals
+  subtotalCents Int
+  taxRate       Float    @default(0) // 0.0825 for 8.25%
+  taxCents      Int      @default(0)
+  discountCents Int      @default(0)
+  totalCents    Int
+
+  // Status: DRAFT, SENT, VIEWED, PAID, OVERDUE, CANCELLED
+  status       String   @default("DRAFT")
+  dueDate      DateTime
+
+  // Timestamps
+  sentAt       DateTime?
+  viewedAt     DateTime?
+  paidAt       DateTime?
+
+  // Payment
+  paymentMethod String?  // CARD, ACH, CHECK, CASH
+  stripeInvoiceId     String?
+  stripePaymentIntent String?
+
+  notes        String?
+
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  business      Business       @relation(fields: [businessId], references: [id])
+  customer      Customer       @relation(fields: [customerId], references: [id])
+  serviceVisits ServiceVisit[]
+
+  @@index([businessId, status])
+  @@index([customerId])
+  @@index([dueDate])
+}
+
+// =============================================================================
+// LEADS
+// =============================================================================
+
+model Lead {
+  id         String  @id @default(cuid())
+  businessId String
+
+  email      String
+  firstName  String?
+  lastName   String?
+  phone      String?
+  address    Json?   // { street, city, state, zip }
+  message    String?
+
+  // Pool Info (from lead form)
+  poolType   String?
+  poolSize   String?
+  currentProvider String?
+
+  // Source
+  source       String   // WEBSITE_FORM, GOOGLE_ADS, YELP, REFERRAL, DOORHANGER, MANUAL
+  sourceDetail String?
+
+  // Status: NEW, CONTACTED, QUOTED, QUALIFIED, WON, LOST
+  status      String    @default("NEW")
+
+  // Quote
+  quotedAmount Int?
+  quotedAt     DateTime?
+
+  // Conversion
+  convertedAt  DateTime?
+  lostReason   String?
+
+  // Follow-up
+  followUpAt   DateTime?
+  assignedTo   String?   // Technician or user ID
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  business Business @relation(fields: [businessId], references: [id])
+
+  @@index([businessId, status])
+  @@index([businessId, followUpAt])
+}
+
+// =============================================================================
+// SITE (Marketing Website)
+// =============================================================================
+
+model Site {
+  id         String @id @default(cuid())
+  businessId String @unique
+
+  // Status: DRAFT, PUBLISHED
+  status String @default("DRAFT")
+
+  // Branding
+  heroHeadline    String?
+  heroSubheadline String?
+  aboutText       String?
+  logoUrl         String?
+
+  // Theme
+  themeId      String @default("v1-classic")
+  primaryColor String @default("#00A0E9") // Aqua blue
+
+  // Features
+  showPricing      Boolean @default(true)
+  showTestimonials Boolean @default(true)
+  enableLeadForm   Boolean @default(true)
+
+  // Service Area
+  serviceAreas     Json?   // ["Phoenix", "Scottsdale", "Tempe"]
+
+  // Domain
+  customDomain String? @unique
+  domainStatus String? // PENDING, ACTIVE, ERROR
+
+  publishedAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  business Business @relation(fields: [businessId], references: [id])
+}
